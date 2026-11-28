@@ -7,7 +7,6 @@ Kalshi Read-Only Watchdog (Public REST API, No Auth Required)
 
 import argparse
 import difflib
-import json
 import re
 import sys
 import time
@@ -17,19 +16,29 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 
 BASE_URL = "https://external-api.kalshi.com/trade-api/v2"
-HEADERS = {"Accept": "application/json", "User-Agent": "kalshi-readonly-watchdog/0.1"}
+HEADERS = {"Accept": "application/json", "User-Agent": "kalshi-readonly-watchdog/0.2"}
 
-# Regex patterns to mask expected rolling values (dates, times, strike numbers)
+# Regex patterns to mask expected rolling values (dates, months, times, signed strike numbers)
 MONTHS = (
     r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
     r"Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
 )
+FULL_MONTHS_CAP = (
+    r"(?:January|February|March|April|May|June|"
+    r"July|August|September|October|November|December)"
+)
 NORMALIZE_PATTERNS = [
     (re.compile(rf"\b{MONTHS}\s+\d{{1,2}}(?:st|nd|rd|th)?(?:,\s*\d{{4}})?\b", re.I), "<DATE>"),
+    (re.compile(rf"\b{MONTHS}\s+\d{{4}}\b", re.I), "<DATE>"),
     (re.compile(r"\b\d{4}-\d{2}-\d{2}\b"), "<DATE>"),
     (re.compile(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b"), "<DATE>"),
     (re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM)?\s*(?:EST|EDT|ET|UTC|CST|PST)?\b", re.I), "<TIME>"),
-    (re.compile(r"\$?\d[\d,]*(?:\.\d+)?%?(?:°[FC]?)?"), "<NUM>"),
+    # Capitalized standalone month names only (avoids masking lowercase verb "may")
+    (re.compile(rf"\b{FULL_MONTHS_CAP}\b"), "<MONTH>"),
+    # Calendar quarters (e.g., Q1, Q2, Q3, Q4)
+    (re.compile(r"\bQ[1-4]\b"), "<QUARTER>"),
+    # Signed numbers, currency, percentages, temperatures (e.g., -0.3%, -75,000, $100, 64°F)
+    (re.compile(r"(?<![A-Za-z0-9])[+-]?\$?\d[\d,]*(?:\.\d+)?%?(?:°[FC]?)?"), "<NUM>"),
 ]
 
 
@@ -86,7 +95,6 @@ def fetch_json(
 def send_webhook(webhook_url: Optional[str], message: str) -> None:
     if not webhook_url:
         return
-    # Works for Discord ("content") and Slack/generic ("text")
     payload = {"content": message, "text": message}
     try:
         requests.post(webhook_url, json=payload, timeout=5)
@@ -114,44 +122,56 @@ def extract_rules_blob(market: Dict[str, Any]) -> str:
     return "\n\n".join(parts)
 
 
+def dedupe_and_sort_events(markets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    by_event: Dict[str, Dict[str, Any]] = {}
+    for m in markets:
+        ev = m.get("event_ticker") or m.get("ticker")
+        if ev not in by_event:
+            by_event[ev] = m
+    return sorted(
+        by_event.values(),
+        key=lambda m: (
+            parse_iso(m.get("close_time"))
+            or parse_iso(m.get("open_time"))
+            or datetime.min.replace(tzinfo=timezone.utc)
+        ),
+    )
+
+
 def run_rule_diff(series_list: List[str], raw: bool = False, webhook: Optional[str] = None) -> None:
     for series in series_list:
         print(f"\n{'=' * 72}\n[RULE-DIFF] Series: {series}")
         open_data, open_err = fetch_json(
-            "/markets", params={"series_ticker": series, "status": "open", "limit": 50}
+            "/markets", params={"series_ticker": series, "status": "open", "limit": 200}
         )
         settled_data, settled_err = fetch_json(
-            "/markets", params={"series_ticker": series, "status": "settled", "limit": 50}
+            "/markets", params={"series_ticker": series, "status": "settled", "limit": 200}
         )
         if (open_err or not open_data) and (settled_err or not settled_data):
             print(f"  [UNKNOWN] Failed to fetch markets: open={open_err}, settled={settled_err}")
             continue
 
-        markets = (open_data or {}).get("markets", []) + (settled_data or {}).get("markets", [])
-        if not markets:
-            print("  No open or settled markets found for this series.")
+        open_events = dedupe_and_sort_events((open_data or {}).get("markets", []))
+        open_keys = {m.get("event_ticker") or m.get("ticker") for m in open_events}
+        settled_events = [
+            m for m in dedupe_and_sort_events((settled_data or {}).get("markets", []))
+            if (m.get("event_ticker") or m.get("ticker")) not in open_keys
+        ]
+
+        # Compare latest settled event -> soonest active event; fall back to two consecutive events
+        if settled_events and open_events:
+            prev_m, curr_m = settled_events[-1], open_events[0]
+        elif len(open_events) >= 2:
+            prev_m, curr_m = open_events[0], open_events[1]
+        elif len(settled_events) >= 2:
+            prev_m, curr_m = settled_events[-2], settled_events[-1]
+        else:
+            count = len(open_events) + len(settled_events)
+            print(f"  Only {count} open/settled event found; need >=2 to diff.")
             continue
 
-        # Deduplicate by event_ticker so multi-strike events compare event-to-event
-        by_event: Dict[str, Dict[str, Any]] = {}
-        for m in markets:
-            ev = m.get("event_ticker") or m.get("ticker")
-            if ev not in by_event:
-                by_event[ev] = m
-
-        # Sort chronologically by open_time (oldest -> newest)
-        ordered = sorted(
-            by_event.values(),
-            key=lambda m: parse_iso(m.get("open_time")) or datetime.min.replace(tzinfo=timezone.utc),
-        )
-
-        if len(ordered) < 2:
-            print(f"  Only {len(ordered)} active/settled event found ({ordered[0].get('ticker')}); need >=2 to diff.")
-            continue
-
-        prev_m, curr_m = ordered[-2], ordered[-1]
-        print(f"  Previous : {prev_m.get('ticker')} (open: {prev_m.get('open_time')}, status: {prev_m.get('status')})")
-        print(f"  Latest   : {curr_m.get('ticker')} (open: {curr_m.get('open_time')}, status: {curr_m.get('status')})")
+        print(f"  Previous : {prev_m.get('ticker')} (close: {prev_m.get('close_time')}, status: {prev_m.get('status')})")
+        print(f"  Latest   : {curr_m.get('ticker')} (close: {curr_m.get('close_time')}, status: {curr_m.get('status')})")
 
         # Timing / close-vs-expiration sanity check
         close_dt = parse_iso(curr_m.get("close_time"))
@@ -176,7 +196,7 @@ def run_rule_diff(series_list: List[str], raw: bool = False, webhook: Optional[s
         curr_cmp = curr_raw if raw else normalize_rule_text(curr_raw)
 
         if prev_cmp == curr_cmp:
-            mode_label = "raw" if raw else "normalized (dates/numbers masked)"
+            mode_label = "raw" if raw else "normalized (dates/months/numbers masked)"
             print(f"  [OK] No structural rule wording drift detected ({mode_label}).")
         else:
             diff_lines = list(
@@ -197,6 +217,7 @@ def run_rule_diff(series_list: List[str], raw: bool = False, webhook: Optional[s
                 f"```diff\n{diff_text[:1500]}\n```",
             )
 
+
 # =====================================================================
 # Mode 2: Short-Duration Window Health Monitor (Adaptive REST Polling)
 # =====================================================================
@@ -209,7 +230,6 @@ def inspect_series_window(series: str) -> Dict[str, Any]:
 
     open_markets = open_data.get("markets", [])
     if open_markets:
-        # Pick soonest-closing active market
         open_markets.sort(key=lambda m: parse_iso(m.get("close_time")) or datetime.max.replace(tzinfo=timezone.utc))
         m = open_markets[0]
         close_dt = parse_iso(m.get("close_time"))
@@ -222,7 +242,6 @@ def inspect_series_window(series: str) -> Dict[str, Any]:
             "seconds_to_close": secs_left,
         }
 
-    # No open market right now -> query unopened markets to find next scheduled window
     next_data, next_err = fetch_json(
         "/markets", params={"series_ticker": series, "status": "unopened", "limit": 20}
     )
@@ -292,7 +311,6 @@ def run_window_monitor(
 
             print(line)
 
-            # Alert on state transitions (e.g., OPEN -> NO_OPEN_WINDOW or UNKNOWN)
             if prev_state is not None and prev_state != state:
                 alert = f"[Kalshi Window Transition] {series}: {prev_state} -> {state}\n{line.strip()}"
                 print(f"  >>> {alert}")
@@ -302,7 +320,6 @@ def run_window_monitor(
         if once:
             break
 
-        # Adaptive polling: tighten inside final M minutes before close
         if min_secs_to_close is not None and min_secs_to_close <= tighten_mins * 60:
             sleep_s = fast_interval
             mode_note = f"FINAL {tighten_mins:.0f}m TIGHTENED"
