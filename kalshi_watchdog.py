@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+"""
+Kalshi Read-Only Watchdog (Public REST API, No Auth Required)
+1. rule-diff: Detect quiet wording changes in recurring series rules + timing gaps.
+2. window:    Monitor short-duration series open windows with HTTP 5xx safety & adaptive polling.
+"""
+
+import argparse
+import difflib
+import json
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+import requests
+
+BASE_URL = "https://external-api.kalshi.com/trade-api/v2"
+HEADERS = {"Accept": "application/json", "User-Agent": "kalshi-readonly-watchdog/0.1"}
+
+# Regex patterns to mask expected rolling values (dates, times, strike numbers)
+MONTHS = (
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+)
+NORMALIZE_PATTERNS = [
+    (re.compile(rf"\b{MONTHS}\s+\d{{1,2}}(?:st|nd|rd|th)?(?:,\s*\d{{4}})?\b", re.I), "<DATE>"),
+    (re.compile(r"\b\d{4}-\d{2}-\d{2}\b"), "<DATE>"),
+    (re.compile(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b"), "<DATE>"),
+    (re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM)?\s*(?:EST|EDT|ET|UTC|CST|PST)?\b", re.I), "<TIME>"),
+    (re.compile(r"\$?\d[\d,]*(?:\.\d+)?%?(?:°[FC]?)?"), "<NUM>"),
+]
+
+
+def parse_iso(ts: Optional[str]) -> Optional[datetime]:
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def fmt_utc(dt: Optional[datetime]) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if dt else "N/A"
+
+
+def fetch_json(
+    path: str,
+    params: Optional[Dict[str, Any]] = None,
+    retries: int = 3,
+    backoff: float = 2.0,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """
+    Returns (data, error_reason).
+    Treats HTTP 5xx / network errors as UNKNOWN rather than empty/closed.
+    """
+    url = f"{BASE_URL}{path}"
+    for attempt in range(1, retries + 1):
+        try:
+            resp = requests.get(url, params=params, headers=HEADERS, timeout=10)
+            if 500 <= resp.status_code < 600:
+                err = f"HTTP {resp.status_code} (server error)"
+                if attempt < retries:
+                    time.sleep(backoff * attempt)
+                    continue
+                return None, err
+            if resp.status_code == 429:
+                err = "HTTP 429 (rate limited)"
+                if attempt < retries:
+                    time.sleep(backoff * attempt * 2)
+                    continue
+                return None, err
+            resp.raise_for_status()
+            return resp.json(), None
+        except requests.RequestException as exc:
+            err = f"Network error: {exc}"
+            if attempt < retries:
+                time.sleep(backoff * attempt)
+                continue
+            return None, err
+    return None, "Exhausted retries"
+
+
+def send_webhook(webhook_url: Optional[str], message: str) -> None:
+    if not webhook_url:
+        return
+    # Works for Discord ("content") and Slack/generic ("text")
+    payload = {"content": message, "text": message}
+    try:
+        requests.post(webhook_url, json=payload, timeout=5)
+    except requests.RequestException as exc:
+        print(f"[WARN] Webhook delivery failed: {exc}", file=sys.stderr)
+
+
+# =====================================================================
+# Mode 1: Recurring Market Rule-Diff + Close/Expiration Gap Checker
+# =====================================================================
+
+def normalize_rule_text(text: str) -> str:
+    cleaned = " ".join(text.split())
+    for pattern, token in NORMALIZE_PATTERNS:
+        cleaned = pattern.sub(token, cleaned)
+    return cleaned
+
+
+def extract_rules_blob(market: Dict[str, Any]) -> str:
+    primary = (market.get("rules_primary") or "").strip()
+    secondary = (market.get("rules_secondary") or "").strip()
+    parts = [f"[PRIMARY]\n{primary}"]
+    if secondary:
+        parts.append(f"[SECONDARY]\n{secondary}")
+    return "\n\n".join(parts)
+
+
+def run_rule_diff(series_list: List[str], raw: bool = False, webhook: Optional[str] = None) -> None:
+    for series in series_list:
+        print(f"\n{'=' * 72}\n[RULE-DIFF] Series: {series}")
+        open_data, open_err = fetch_json(
+            "/markets", params={"series_ticker": series, "status": "open", "limit": 50}
+        )
+        settled_data, settled_err = fetch_json(
+            "/markets", params={"series_ticker": series, "status": "settled", "limit": 50}
+        )
+        if (open_err or not open_data) and (settled_err or not settled_data):
+            print(f"  [UNKNOWN] Failed to fetch markets: open={open_err}, settled={settled_err}")
+            continue
+
+        markets = (open_data or {}).get("markets", []) + (settled_data or {}).get("markets", [])
+        if not markets:
+            print("  No open or settled markets found for this series.")
+            continue
+
+        # Deduplicate by event_ticker so multi-strike events compare event-to-event
+        by_event: Dict[str, Dict[str, Any]] = {}
+        for m in markets:
+            ev = m.get("event_ticker") or m.get("ticker")
+            if ev not in by_event:
+                by_event[ev] = m
+
+        # Sort chronologically by open_time (oldest -> newest)
+        ordered = sorted(
+            by_event.values(),
+            key=lambda m: parse_iso(m.get("open_time")) or datetime.min.replace(tzinfo=timezone.utc),
+        )
+
+        if len(ordered) < 2:
+            print(f"  Only {len(ordered)} active/settled event found ({ordered[0].get('ticker')}); need >=2 to diff.")
+            continue
+
+        prev_m, curr_m = ordered[-2], ordered[-1]
+        print(f"  Previous : {prev_m.get('ticker')} (open: {prev_m.get('open_time')}, status: {prev_m.get('status')})")
+        print(f"  Latest   : {curr_m.get('ticker')} (open: {curr_m.get('open_time')}, status: {curr_m.get('status')})")
+
+        # Timing / close-vs-expiration sanity check
+        close_dt = parse_iso(curr_m.get("close_time"))
+        exp_dt = parse_iso(curr_m.get("expected_expiration_time"))
+        can_early = curr_m.get("can_close_early")
+        print(
+            f"  Timing   : close={fmt_utc(close_dt)} | expected_exp={fmt_utc(exp_dt)} "
+            f"| can_close_early={can_early}"
+        )
+        if close_dt and exp_dt:
+            gap_min = (exp_dt - close_dt).total_seconds() / 60.0
+            if abs(gap_min) >= 1:
+                direction = "BEFORE" if gap_min > 0 else "AFTER"
+                print(
+                    f"  [TIMING NOTE] close_time is {abs(gap_min):.1f} min {direction} "
+                    f"expected_expiration_time"
+                )
+
+        prev_raw = extract_rules_blob(prev_m)
+        curr_raw = extract_rules_blob(curr_m)
+        prev_cmp = prev_raw if raw else normalize_rule_text(prev_raw)
+        curr_cmp = curr_raw if raw else normalize_rule_text(curr_raw)
+
+        if prev_cmp == curr_cmp:
+            mode_label = "raw" if raw else "normalized (dates/numbers masked)"
+            print(f"  [OK] No structural rule wording drift detected ({mode_label}).")
+        else:
+            diff_lines = list(
+                difflib.unified_diff(
+                    prev_cmp.splitlines(),
+                    curr_cmp.splitlines(),
+                    fromfile=prev_m.get("ticker", "prev"),
+                    tofile=curr_m.get("ticker", "curr"),
+                    lineterm="",
+                )
+            )
+            diff_text = "\n".join(diff_lines)
+            print("  [ALERT] RULE WORDING DRIFT DETECTED:")
+            print(diff_text)
+            send_webhook(
+                webhook,
+                f"[Kalshi Rule Drift] {series}: {prev_m.get('ticker')} -> {curr_m.get('ticker')}\n"
+                f"```diff\n{diff_text[:1500]}\n```",
+            )
+
+# =====================================================================
+# Mode 2: Short-Duration Window Health Monitor (Adaptive REST Polling)
+# =====================================================================
+
+def inspect_series_window(series: str) -> Dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    open_data, err = fetch_json("/markets", params={"series_ticker": series, "status": "open", "limit": 20})
+    if err or open_data is None:
+        return {"series": series, "state": "UNKNOWN", "reason": err, "seconds_to_close": None}
+
+    open_markets = open_data.get("markets", [])
+    if open_markets:
+        # Pick soonest-closing active market
+        open_markets.sort(key=lambda m: parse_iso(m.get("close_time")) or datetime.max.replace(tzinfo=timezone.utc))
+        m = open_markets[0]
+        close_dt = parse_iso(m.get("close_time"))
+        secs_left = (close_dt - now).total_seconds() if close_dt else None
+        return {
+            "series": series,
+            "state": "OPEN",
+            "ticker": m.get("ticker"),
+            "close_time": fmt_utc(close_dt),
+            "seconds_to_close": secs_left,
+        }
+
+    # No open market right now -> query unopened markets to find next scheduled window
+    next_data, next_err = fetch_json(
+        "/markets", params={"series_ticker": series, "status": "unopened", "limit": 20}
+    )
+    if next_err or next_data is None:
+        return {
+            "series": series,
+            "state": "NO_OPEN_WINDOW",
+            "next_open": f"UNKNOWN ({next_err})",
+            "seconds_to_close": None,
+        }
+
+    upcoming = next_data.get("markets", [])
+    upcoming = [m for m in upcoming if parse_iso(m.get("open_time"))]
+    upcoming.sort(key=lambda m: parse_iso(m.get("open_time")))
+    if upcoming:
+        nxt = upcoming[0]
+        open_dt = parse_iso(nxt.get("open_time"))
+        return {
+            "series": series,
+            "state": "NO_OPEN_WINDOW",
+            "next_ticker": nxt.get("ticker"),
+            "next_open": fmt_utc(open_dt),
+            "seconds_to_close": None,
+        }
+
+    return {
+        "series": series,
+        "state": "NO_OPEN_WINDOW",
+        "next_open": "None scheduled in API response",
+        "seconds_to_close": None,
+    }
+
+
+def run_window_monitor(
+    series_list: List[str],
+    slow_interval: int,
+    fast_interval: int,
+    tighten_mins: float,
+    once: bool,
+    webhook: Optional[str],
+) -> None:
+    last_states: Dict[str, str] = {}
+
+    while True:
+        ts = fmt_utc(datetime.now(timezone.utc))
+        min_secs_to_close: Optional[float] = None
+        print(f"\n[{ts}] Polling {len(series_list)} series...")
+
+        for series in series_list:
+            res = inspect_series_window(series)
+            state = res["state"]
+            prev_state = last_states.get(series)
+
+            if state == "OPEN":
+                left = res["seconds_to_close"]
+                left_str = f"{left:.0f}s left" if left is not None else "unknown"
+                line = f"  {series}: OPEN | {res['ticker']} | closes {res['close_time']} ({left_str})"
+                if left is not None and left >= 0:
+                    min_secs_to_close = left if min_secs_to_close is None else min(min_secs_to_close, left)
+            elif state == "NO_OPEN_WINDOW":
+                line = (
+                    f"  {series}: NO_OPEN_WINDOW | next={res.get('next_ticker', 'N/A')} "
+                    f"opens at {res.get('next_open')}"
+                )
+            else:
+                line = f"  {series}: UNKNOWN (not closed!) | {res.get('reason')}"
+
+            print(line)
+
+            # Alert on state transitions (e.g., OPEN -> NO_OPEN_WINDOW or UNKNOWN)
+            if prev_state is not None and prev_state != state:
+                alert = f"[Kalshi Window Transition] {series}: {prev_state} -> {state}\n{line.strip()}"
+                print(f"  >>> {alert}")
+                send_webhook(webhook, alert)
+            last_states[series] = state
+
+        if once:
+            break
+
+        # Adaptive polling: tighten inside final M minutes before close
+        if min_secs_to_close is not None and min_secs_to_close <= tighten_mins * 60:
+            sleep_s = fast_interval
+            mode_note = f"FINAL {tighten_mins:.0f}m TIGHTENED"
+        else:
+            sleep_s = slow_interval
+            mode_note = "NORMAL"
+
+        print(f"  Next poll in {sleep_s}s ({mode_note})...")
+        time.sleep(sleep_s)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Kalshi Read-Only Watchdog (Rule-Diff & Window Health)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_diff = sub.add_parser("rule-diff", help="Diff rules text between consecutive events in recurring series")
+    p_diff.add_argument("--series", nargs="+", default=["KXHIGHNY", "KXBTC15M"], help="Series tickers to inspect")
+    p_diff.add_argument("--raw", action="store_true", help="Disable date/number normalization and show raw diff")
+    p_diff.add_argument("--webhook", default=None, help="Optional Discord/Slack webhook URL for alerts")
+
+    p_win = sub.add_parser("window", help="Monitor open trading windows with 5xx safety & adaptive polling")
+    p_win.add_argument("--series", nargs="+", default=["KXBTC15M"], help="Short-duration series tickers")
+    p_win.add_argument("--slow", type=int, default=60, help="Normal polling interval in seconds (default: 60)")
+    p_win.add_argument("--fast", type=int, default=15, help="Tightened polling interval near close (default: 15)")
+    p_win.add_argument("--tighten-mins", type=float, default=5.0, help="Minutes before close to tighten polling")
+    p_win.add_argument("--once", action="store_true", help="Run a single check and exit")
+    p_win.add_argument("--webhook", default=None, help="Optional Discord/Slack webhook URL for state alerts")
+
+    args = parser.parse_args()
+    if args.cmd == "rule-diff":
+        run_rule_diff(args.series, raw=args.raw, webhook=args.webhook)
+    elif args.cmd == "window":
+        run_window_monitor(
+            args.series,
+            slow_interval=args.slow,
+            fast_interval=args.fast,
+            tighten_mins=args.tighten_mins,
+            once=args.once,
+            webhook=args.webhook,
+        )
+
+
+if __name__ == "__main__":
+    main()
