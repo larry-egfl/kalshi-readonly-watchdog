@@ -3,10 +3,13 @@
 Kalshi Read-Only Watchdog (Public REST API, No Auth Required)
 1. rule-diff: Detect quiet wording changes in recurring series rules + timing gaps.
 2. window:    Monitor short-duration series open windows with HTTP 5xx safety & adaptive polling.
+3. depth-log: Capture orderbook spread and depth decay during the final N seconds before close.
 """
 
 import argparse
+import csv
 import difflib
+import os
 import re
 import sys
 import time
@@ -16,7 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 
 BASE_URL = "https://external-api.kalshi.com/trade-api/v2"
-HEADERS = {"Accept": "application/json", "User-Agent": "kalshi-readonly-watchdog/0.2"}
+HEADERS = {"Accept": "application/json", "User-Agent": "kalshi-readonly-watchdog/0.3"}
 
 # Regex patterns to mask expected rolling values (dates, months, times, signed strike numbers)
 MONTHS = (
@@ -33,11 +36,8 @@ NORMALIZE_PATTERNS = [
     (re.compile(r"\b\d{4}-\d{2}-\d{2}\b"), "<DATE>"),
     (re.compile(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b"), "<DATE>"),
     (re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM)?\s*(?:EST|EDT|ET|UTC|CST|PST)?\b", re.I), "<TIME>"),
-    # Capitalized standalone month names only (avoids masking lowercase verb "may")
     (re.compile(rf"\b{FULL_MONTHS_CAP}\b"), "<MONTH>"),
-    # Calendar quarters (e.g., Q1, Q2, Q3, Q4)
     (re.compile(r"\bQ[1-4]\b"), "<QUARTER>"),
-    # Signed numbers, currency, percentages, temperatures (e.g., -0.3%, -75,000, $100, 64°F)
     (re.compile(r"(?<![A-Za-z0-9])[+-]?\$?\d[\d,]*(?:\.\d+)?%?(?:°[FC]?)?"), "<NUM>"),
 ]
 
@@ -61,10 +61,6 @@ def fetch_json(
     retries: int = 3,
     backoff: float = 2.0,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """
-    Returns (data, error_reason).
-    Treats HTTP 5xx / network errors as UNKNOWN rather than empty/closed.
-    """
     url = f"{BASE_URL}{path}"
     for attempt in range(1, retries + 1):
         try:
@@ -158,7 +154,6 @@ def run_rule_diff(series_list: List[str], raw: bool = False, webhook: Optional[s
             if (m.get("event_ticker") or m.get("ticker")) not in open_keys
         ]
 
-        # Compare latest settled event -> soonest active event; fall back to two consecutive events
         if settled_events and open_events:
             prev_m, curr_m = settled_events[-1], open_events[0]
         elif len(open_events) >= 2:
@@ -173,7 +168,6 @@ def run_rule_diff(series_list: List[str], raw: bool = False, webhook: Optional[s
         print(f"  Previous : {prev_m.get('ticker')} (close: {prev_m.get('close_time')}, status: {prev_m.get('status')})")
         print(f"  Latest   : {curr_m.get('ticker')} (close: {curr_m.get('close_time')}, status: {curr_m.get('status')})")
 
-        # Timing / close-vs-expiration sanity check
         close_dt = parse_iso(curr_m.get("close_time"))
         exp_dt = parse_iso(curr_m.get("expected_expiration_time"))
         can_early = curr_m.get("can_close_early")
@@ -239,6 +233,7 @@ def inspect_series_window(series: str) -> Dict[str, Any]:
             "state": "OPEN",
             "ticker": m.get("ticker"),
             "close_time": fmt_utc(close_dt),
+            "close_dt": close_dt,
             "seconds_to_close": secs_left,
         }
 
@@ -331,8 +326,158 @@ def run_window_monitor(
         time.sleep(sleep_s)
 
 
+# =====================================================================
+# Mode 3: Final-Seconds Orderbook Spread & Depth Decay Logger
+# =====================================================================
+
+def parse_orderbook_side(levels: Any) -> List[Tuple[int, int]]:
+    """Normalize Kalshi orderbook levels [[price_cents, qty], ...] sorted highest price first."""
+    parsed: List[Tuple[int, int]] = []
+    if not isinstance(levels, list):
+        return parsed
+    for item in levels:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            try:
+                parsed.append((int(item[0]), int(item[1])))
+            except (TypeError, ValueError):
+                continue
+        elif isinstance(item, dict) and "price" in item and "quantity" in item:
+            try:
+                parsed.append((int(item["price"]), int(item["quantity"])))
+            except (TypeError, ValueError):
+                continue
+    parsed.sort(key=lambda x: x[0], reverse=True)
+    return parsed
+
+
+def snapshot_orderbook(ticker: str) -> Optional[Dict[str, Any]]:
+    data, err = fetch_json(f"/markets/{ticker}/orderbook", retries=1)
+    if err or not data:
+        return None
+    ob = data.get("orderbook") or data
+    yes_bids = parse_orderbook_side(ob.get("yes"))
+    no_bids = parse_orderbook_side(ob.get("no"))
+
+    best_yes_bid = yes_bids[0][0] if yes_bids else None
+    best_yes_qty = yes_bids[0][1] if yes_bids else 0
+    best_no_bid = no_bids[0][0] if no_bids else None
+    best_no_qty = no_bids[0][1] if no_bids else 0
+
+    # Binary option identity: Best Yes Ask = 100 - Best No Bid
+    implied_yes_ask = (100 - best_no_bid) if best_no_bid is not None else None
+    spread = (
+        (implied_yes_ask - best_yes_bid)
+        if (implied_yes_ask is not None and best_yes_bid is not None)
+        else None
+    )
+
+    top3_yes_qty = sum(q for _, q in yes_bids[:3])
+    top3_no_qty = sum(q for _, q in no_bids[:3])
+
+    return {
+        "best_yes_bid": best_yes_bid,
+        "best_yes_qty": best_yes_qty,
+        "implied_yes_ask": implied_yes_ask,
+        "best_no_qty": best_no_qty,
+        "spread_cents": spread,
+        "top3_yes_qty": top3_yes_qty,
+        "top3_no_qty": top3_no_qty,
+    }
+
+
+def run_depth_logger(
+    series: str,
+    windows: int,
+    final_secs: int,
+    interval: float,
+    csv_path: str,
+) -> None:
+    file_exists = os.path.exists(csv_path)
+    csv_file = open(csv_path, "a", newline="", encoding="utf-8")
+    writer = csv.writer(csv_file)
+    if not file_exists:
+        writer.writerow([
+            "timestamp_utc",
+            "series",
+            "ticker",
+            "secs_to_close",
+            "best_yes_bid",
+            "implied_yes_ask",
+            "spread_cents",
+            "top_bid_qty",
+            "top_ask_qty",
+            "top3_yes_qty",
+            "top3_no_qty",
+        ])
+
+    completed = 0
+    print(f"[DEPTH-LOG] Watching {series} | target={windows} windows | final {final_secs}s every {interval}s -> {csv_path}")
+
+    try:
+        while completed < windows:
+            win = inspect_series_window(series)
+            if win["state"] != "OPEN":
+                print(f"[{fmt_utc(datetime.now(timezone.utc))}] {series} is {win['state']} (next: {win.get('next_open', 'N/A')}). Waiting 15s...")
+                time.sleep(15)
+                continue
+
+            ticker = win["ticker"]
+            close_dt: datetime = win["close_dt"]
+            secs_left = (close_dt - datetime.now(timezone.utc)).total_seconds()
+
+            if secs_left > final_secs:
+                wait_s = min(max(secs_left - final_secs, 1.0), 30.0)
+                print(f"[{fmt_utc(datetime.now(timezone.utc))}] {ticker}: {secs_left:.0f}s to close — sleeping {wait_s:.0f}s until final {final_secs}s...")
+                time.sleep(wait_s)
+                continue
+
+            print(f"\n>>> Capturing final {final_secs}s of {ticker} (closes {fmt_utc(close_dt)})...")
+            samples = 0
+            while True:
+                now = datetime.now(timezone.utc)
+                rem = (close_dt - now).total_seconds()
+                if rem < -1.0:
+                    break
+                snap = snapshot_orderbook(ticker)
+                ts_str = now.strftime("%Y-%m-%d %H:%M:%S")
+                if snap:
+                    bid_s = f"{snap['best_yes_bid']}c" if snap["best_yes_bid"] is not None else "None"
+                    ask_s = f"{snap['implied_yes_ask']}c" if snap["implied_yes_ask"] is not None else "None"
+                    spr_s = f"{snap['spread_cents']}c" if snap["spread_cents"] is not None else "N/A"
+                    print(
+                        f"  T-{max(rem, 0):4.1f}s | bid={bid_s:>4} (x{snap['best_yes_qty']}) | "
+                        f"ask={ask_s:>4} (x{snap['best_no_qty']}) | spread={spr_s:>4} | "
+                        f"top3_depth={snap['top3_yes_qty']}/{snap['top3_no_qty']}"
+                    )
+                    writer.writerow([
+                        ts_str,
+                        series,
+                        ticker,
+                        round(rem, 1),
+                        snap["best_yes_bid"],
+                        snap["implied_yes_ask"],
+                        snap["spread_cents"],
+                        snap["best_yes_qty"],
+                        snap["best_no_qty"],
+                        snap["top3_yes_qty"],
+                        snap["top3_no_qty"],
+                    ])
+                    csv_file.flush()
+                    samples += 1
+                else:
+                    print(f"  T-{max(rem, 0):4.1f}s | orderbook unavailable/empty")
+
+                time.sleep(interval)
+
+            completed += 1
+            print(f"<<< Completed window {completed}/{windows} ({ticker}, {samples} snapshots saved).")
+            time.sleep(3)
+    finally:
+        csv_file.close()
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Kalshi Read-Only Watchdog (Rule-Diff & Window Health)")
+    parser = argparse.ArgumentParser(description="Kalshi Read-Only Watchdog (Rule-Diff, Window Health & Depth Logger)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_diff = sub.add_parser("rule-diff", help="Diff rules text between consecutive events in recurring series")
@@ -348,6 +493,13 @@ def main() -> None:
     p_win.add_argument("--once", action="store_true", help="Run a single check and exit")
     p_win.add_argument("--webhook", default=None, help="Optional Discord/Slack webhook URL for state alerts")
 
+    p_dep = sub.add_parser("depth-log", help="Log orderbook spread & top-of-book depth in the final seconds")
+    p_dep.add_argument("--series", default="KXBTC15M", help="Short-duration series ticker (default: KXBTC15M)")
+    p_dep.add_argument("--windows", type=int, default=3, help="Number of windows to capture (default: 3)")
+    p_dep.add_argument("--final-secs", type=int, default=60, help="Capture window before close in seconds (default: 60)")
+    p_dep.add_argument("--interval", type=float, default=2.0, help="Sampling interval in seconds (default: 2.0)")
+    p_dep.add_argument("--csv", default="depth_log.csv", help="Output CSV path (default: depth_log.csv)")
+
     args = parser.parse_args()
     if args.cmd == "rule-diff":
         run_rule_diff(args.series, raw=args.raw, webhook=args.webhook)
@@ -359,6 +511,14 @@ def main() -> None:
             tighten_mins=args.tighten_mins,
             once=args.once,
             webhook=args.webhook,
+        )
+    elif args.cmd == "depth-log":
+        run_depth_logger(
+            series=args.series,
+            windows=args.windows,
+            final_secs=args.final_secs,
+            interval=args.interval,
+            csv_path=args.csv,
         )
 
 
