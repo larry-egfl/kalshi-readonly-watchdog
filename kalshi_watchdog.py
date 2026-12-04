@@ -14,12 +14,12 @@ import re
 import sys
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import requests
 
 BASE_URL = "https://external-api.kalshi.com/trade-api/v2"
-HEADERS = {"Accept": "application/json", "User-Agent": "kalshi-readonly-watchdog/0.3"}
+HEADERS = {"Accept": "application/json", "User-Agent": "kalshi-readonly-watchdog/0.4"}
 
 # Regex patterns to mask expected rolling values (dates, months, times, signed strike numbers)
 MONTHS = (
@@ -330,22 +330,32 @@ def run_window_monitor(
 # Mode 3: Final-Seconds Orderbook Spread & Depth Decay Logger
 # =====================================================================
 
-def parse_orderbook_side(levels: Any) -> List[Tuple[int, int]]:
-    """Normalize Kalshi orderbook levels [[price_cents, qty], ...] sorted highest price first."""
-    parsed: List[Tuple[int, int]] = []
+def parse_orderbook_side(levels: Any, is_dollars: bool = False) -> List[Tuple[float, float]]:
+    """
+    Normalize Kalshi orderbook levels [[price, qty], ...] into [(price_cents, qty), ...]
+    sorted highest price first. Supports both orderbook_fp (*_dollars) and legacy cents.
+    """
+    parsed: List[Tuple[float, float]] = []
     if not isinstance(levels, list):
         return parsed
+    scale = 100.0 if is_dollars else 1.0
     for item in levels:
+        price_val: Optional[float] = None
+        qty_val: Optional[float] = None
         if isinstance(item, (list, tuple)) and len(item) >= 2:
             try:
-                parsed.append((int(item[0]), int(item[1])))
+                price_val = float(item[0]) * scale
+                qty_val = float(item[1])
             except (TypeError, ValueError):
                 continue
         elif isinstance(item, dict) and "price" in item and "quantity" in item:
             try:
-                parsed.append((int(item["price"]), int(item["quantity"])))
+                price_val = float(item["price"]) * scale
+                qty_val = float(item["quantity"])
             except (TypeError, ValueError):
                 continue
+        if price_val is not None and qty_val is not None and qty_val > 0:
+            parsed.append((round(price_val, 2), round(qty_val, 2)))
     parsed.sort(key=lambda x: x[0], reverse=True)
     return parsed
 
@@ -354,25 +364,35 @@ def snapshot_orderbook(ticker: str) -> Optional[Dict[str, Any]]:
     data, err = fetch_json(f"/markets/{ticker}/orderbook", retries=1)
     if err or not data:
         return None
-    ob = data.get("orderbook") or data
-    yes_bids = parse_orderbook_side(ob.get("yes"))
-    no_bids = parse_orderbook_side(ob.get("no"))
+
+    if "orderbook_fp" in data and isinstance(data["orderbook_fp"], dict):
+        ob = data["orderbook_fp"]
+        yes_bids = parse_orderbook_side(ob.get("yes_dollars"), is_dollars=True)
+        no_bids = parse_orderbook_side(ob.get("no_dollars"), is_dollars=True)
+    else:
+        ob = data.get("orderbook") or data
+        if "yes_dollars" in ob or "no_dollars" in ob:
+            yes_bids = parse_orderbook_side(ob.get("yes_dollars"), is_dollars=True)
+            no_bids = parse_orderbook_side(ob.get("no_dollars"), is_dollars=True)
+        else:
+            yes_bids = parse_orderbook_side(ob.get("yes"), is_dollars=False)
+            no_bids = parse_orderbook_side(ob.get("no"), is_dollars=False)
 
     best_yes_bid = yes_bids[0][0] if yes_bids else None
-    best_yes_qty = yes_bids[0][1] if yes_bids else 0
+    best_yes_qty = yes_bids[0][1] if yes_bids else 0.0
     best_no_bid = no_bids[0][0] if no_bids else None
-    best_no_qty = no_bids[0][1] if no_bids else 0
+    best_no_qty = no_bids[0][1] if no_bids else 0.0
 
-    # Binary option identity: Best Yes Ask = 100 - Best No Bid
-    implied_yes_ask = (100 - best_no_bid) if best_no_bid is not None else None
+    # Binary option identity: Best Yes Ask = 100c - Best No Bid
+    implied_yes_ask = round(100.0 - best_no_bid, 2) if best_no_bid is not None else None
     spread = (
-        (implied_yes_ask - best_yes_bid)
+        round(implied_yes_ask - best_yes_bid, 2)
         if (implied_yes_ask is not None and best_yes_bid is not None)
         else None
     )
 
-    top3_yes_qty = sum(q for _, q in yes_bids[:3])
-    top3_no_qty = sum(q for _, q in no_bids[:3])
+    top3_yes_qty = round(sum(q for _, q in yes_bids[:3]), 2)
+    top3_no_qty = round(sum(q for _, q in no_bids[:3]), 2)
 
     return {
         "best_yes_bid": best_yes_bid,
@@ -401,8 +421,8 @@ def run_depth_logger(
             "series",
             "ticker",
             "secs_to_close",
-            "best_yes_bid",
-            "implied_yes_ask",
+            "best_yes_bid_c",
+            "implied_yes_ask_c",
             "spread_cents",
             "top_bid_qty",
             "top_ask_qty",
@@ -411,6 +431,7 @@ def run_depth_logger(
         ])
 
     completed = 0
+    seen_tickers: Set[str] = set()
     print(f"[DEPTH-LOG] Watching {series} | target={windows} windows | final {final_secs}s every {interval}s -> {csv_path}")
 
     try:
@@ -424,6 +445,12 @@ def run_depth_logger(
             ticker = win["ticker"]
             close_dt: datetime = win["close_dt"]
             secs_left = (close_dt - datetime.now(timezone.utc)).total_seconds()
+
+            # Skip already-captured or just-expired tickers lingering in API cache
+            if ticker in seen_tickers or secs_left <= 0:
+                print(f"[{fmt_utc(datetime.now(timezone.utc))}] Waiting for next fresh window (skipping {ticker})...")
+                time.sleep(5)
+                continue
 
             if secs_left > final_secs:
                 wait_s = min(max(secs_left - final_secs, 1.0), 30.0)
@@ -441,13 +468,13 @@ def run_depth_logger(
                 snap = snapshot_orderbook(ticker)
                 ts_str = now.strftime("%Y-%m-%d %H:%M:%S")
                 if snap:
-                    bid_s = f"{snap['best_yes_bid']}c" if snap["best_yes_bid"] is not None else "None"
-                    ask_s = f"{snap['implied_yes_ask']}c" if snap["implied_yes_ask"] is not None else "None"
-                    spr_s = f"{snap['spread_cents']}c" if snap["spread_cents"] is not None else "N/A"
+                    bid_s = f"{snap['best_yes_bid']:.2f}c" if snap["best_yes_bid"] is not None else "None"
+                    ask_s = f"{snap['implied_yes_ask']:.2f}c" if snap["implied_yes_ask"] is not None else "None"
+                    spr_s = f"{snap['spread_cents']:.2f}c" if snap["spread_cents"] is not None else "N/A"
                     print(
-                        f"  T-{max(rem, 0):4.1f}s | bid={bid_s:>4} (x{snap['best_yes_qty']}) | "
-                        f"ask={ask_s:>4} (x{snap['best_no_qty']}) | spread={spr_s:>4} | "
-                        f"top3_depth={snap['top3_yes_qty']}/{snap['top3_no_qty']}"
+                        f"  T-{max(rem, 0):4.1f}s | bid={bid_s:>7} (x{snap['best_yes_qty']:.1f}) | "
+                        f"ask={ask_s:>7} (x{snap['best_no_qty']:.1f}) | spread={spr_s:>6} | "
+                        f"top3_depth={snap['top3_yes_qty']:.1f}/{snap['top3_no_qty']:.1f}"
                     )
                     writer.writerow([
                         ts_str,
@@ -469,9 +496,11 @@ def run_depth_logger(
 
                 time.sleep(interval)
 
-            completed += 1
-            print(f"<<< Completed window {completed}/{windows} ({ticker}, {samples} snapshots saved).")
-            time.sleep(3)
+            seen_tickers.add(ticker)
+            if samples > 0:
+                completed += 1
+                print(f"<<< Completed window {completed}/{windows} ({ticker}, {samples} snapshots saved).")
+            time.sleep(5)
     finally:
         csv_file.close()
 
